@@ -191,8 +191,13 @@ test('symlinks are followed for user plugins but not for workspace plugins', pos
   mkdirSync(join(cwd, '.git'), { recursive: true });
   mkdirSync(join(cwd, '.agents', 'plugins'), { recursive: true });
   symlinkSync(target, join(cwd, '.agents', 'plugins', 'linked'));
-  const local = plugin(join(cwd, '.agents', 'plugins', 'local'), { skills: ['./escape'] });
+  const local = plugin(join(cwd, '.agents', 'plugins', 'local'), { skills: ['./escape', './via/nine'] });
   symlinkSync(join(target, 'skills', 'nine'), join(local, 'escape'));
+  // A link in a middle component escapes as well: lstat only looks at the last one.
+  symlinkSync(join(target, 'skills'), join(local, 'via'));
+  const sneaky = plugin(join(root, 'outside-agent', 'plugins', 'sneaky'));
+  skill(join(sneaky, 'skills', 'ten'));
+  symlinkSync(join(root, 'outside-agent'), join(cwd, '.agent'));
 
   const roots = await resolveAgyPluginSkillRoots({ cwd, geminiDir, appDataDir });
   assert.deepEqual(paths(roots), [
@@ -209,7 +214,12 @@ test('host resolveNativeRoots follows BB_ANTIGRAVITY_GEMINI_DIR and answers the 
   const customPlugin = plugin(join(custom, 'config', 'plugins', 'custom-plugin'), { skills: ['./one'] });
   skill(join(customPlugin, 'one'));
 
-  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, BB_ANTIGRAVITY_GEMINI_DIR: process.env.BB_ANTIGRAVITY_GEMINI_DIR };
+  const saved = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    BB_ANTIGRAVITY_GEMINI_DIR: process.env.BB_ANTIGRAVITY_GEMINI_DIR,
+    BB_ANTIGRAVITY_APP_DATA_DIR: process.env.BB_ANTIGRAVITY_APP_DATA_DIR,
+  };
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
@@ -219,6 +229,7 @@ test('host resolveNativeRoots follows BB_ANTIGRAVITY_GEMINI_DIR and answers the 
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   delete process.env.BB_ANTIGRAVITY_GEMINI_DIR;
+  delete process.env.BB_ANTIGRAVITY_APP_DATA_DIR;
 
   const output = experimental_nativeRootsHostContract.resolveNativeRoots.output;
   const fromHome = output.parse(await hostEntry.handlers.resolveNativeRoots({ cwd: null, providerId: 'antigravity-plus' }, {}));

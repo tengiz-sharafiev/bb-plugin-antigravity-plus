@@ -35,15 +35,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function kind(path: string, origin: Origin): Promise<Kind> {
+/** `base` is the workspace directory a project path lies in, or null for user paths, whose symlinks are followed. */
+async function kind(path: string, base: string | null): Promise<Kind> {
   try {
-    const entry = await lstat(path);
-    if (entry.isFile()) return "file";
-    if (entry.isDirectory()) return "directory";
-    // Workspace content is untrusted: a symlink in a cloned repository could point anywhere on the host.
-    if (!entry.isSymbolicLink() || origin !== "user") return "missing";
-    const target = await stat(path);
-    return target.isFile() ? "file" : target.isDirectory() ? "directory" : "missing";
+    // Workspace content is untrusted: a symlink anywhere below the workspace, not only the last component,
+    // could point anywhere on the host.
+    for (let dir = path; base !== null && dir.length > base.length; dir = dirname(dir)) {
+      if ((await lstat(dir)).isSymbolicLink()) return "missing";
+    }
+    const entry = await stat(path);
+    return entry.isFile() ? "file" : entry.isDirectory() ? "directory" : "missing";
   } catch {
     return "missing";
   }
@@ -73,14 +74,14 @@ async function readEnabledOverrides(geminiDir: string): Promise<Map<string, bool
 }
 
 /** The plugin's manifest; undefined when the directory is no plugin, null when its manifest is unreadable. */
-async function readManifest(pluginDir: string, origin: Origin): Promise<Record<string, unknown> | null | undefined> {
+async function readManifest(pluginDir: string, base: string | null): Promise<Record<string, unknown> | null | undefined> {
   for (const manifestDir of MANIFEST_DIRS) {
     const dir = join(pluginDir, manifestDir);
-    if (manifestDir && (await kind(dir, origin)) !== "directory") continue;
+    if (manifestDir && (await kind(dir, base)) !== "directory") continue;
     const names = await readdir(dir).catch(() => [] as string[]);
     // agy matches the manifest name case-insensitively (`Plugin.json`).
     const name = names.find(candidate => candidate.toLowerCase() === "plugin.json");
-    if (!name || (await kind(join(dir, name), origin)) !== "file") continue;
+    if (!name || (await kind(join(dir, name), base)) !== "file") continue;
     try {
       const manifest = parseJson(await readFile(join(dir, name), "utf8"));
       return isRecord(manifest) ? manifest : null;
@@ -110,7 +111,7 @@ async function workspaceDirs(cwd: string): Promise<string[]> {
   const dirs: string[] = [];
   for (let dir = start; ; dir = dirname(dir)) {
     dirs.push(dir);
-    if ((await kind(join(dir, ".git"), "project")) !== "missing") return dirs;
+    if ((await kind(join(dir, ".git"), dir)) !== "missing") return dirs;
     // Outside a repository agy treats the workspace itself as the project root.
     if (dirname(dir) === dir) return [start];
   }
@@ -118,12 +119,12 @@ async function workspaceDirs(cwd: string): Promise<string[]> {
 
 export async function resolveAgyPluginSkillRoots(args: AgyPluginSkillRootsArgs): Promise<AgyPluginSkillRoot[]> {
   const overrides = await readEnabledOverrides(args.geminiDir);
-  const pluginParents: { path: string; origin: Origin }[] = [
+  const pluginParents: { path: string; origin: Origin; base: string | null }[] = [
     ...(args.cwd === null ? [] : await workspaceDirs(args.cwd)).flatMap(dir =>
-      WORKSPACE_PLUGIN_DIRS.map(name => ({ path: join(dir, name, "plugins"), origin: "project" as const })),
+      WORKSPACE_PLUGIN_DIRS.map(name => ({ path: join(dir, name, "plugins"), origin: "project" as const, base: dir })),
     ),
-    { path: join(args.geminiDir, "config", "plugins"), origin: "user" },
-    { path: join(args.appDataDir, "plugins"), origin: "user" },
+    { path: join(args.geminiDir, "config", "plugins"), origin: "user", base: null },
+    { path: join(args.appDataDir, "plugins"), origin: "user", base: null },
   ];
 
   const roots: AgyPluginSkillRoot[] = [];
@@ -135,23 +136,23 @@ export async function resolveAgyPluginSkillRoots(args: AgyPluginSkillRootsArgs):
   };
 
   for (const parent of pluginParents) {
-    if ((await kind(parent.path, parent.origin)) !== "directory") continue;
+    if ((await kind(parent.path, parent.base)) !== "directory") continue;
     const names = (await readdir(parent.path).catch(() => [] as string[])).sort();
     for (const name of names) {
       const pluginDir = join(parent.path, name);
-      if ((await kind(pluginDir, parent.origin)) !== "directory") continue;
-      const manifest = await readManifest(pluginDir, parent.origin);
+      if ((await kind(pluginDir, parent.base)) !== "directory") continue;
+      const manifest = await readManifest(pluginDir, parent.base);
       if (!manifest) continue;
       if (!(overrides.get(name) ?? manifest.disabled !== true)) continue;
 
       const defaultSkills = join(pluginDir, "skills");
-      if ((await kind(defaultSkills, parent.origin)) === "directory") {
+      if ((await kind(defaultSkills, parent.base)) === "directory") {
         add({ path: defaultSkills, origin: parent.origin, shape: "skills" });
       }
       for (const entry of manifestSkillEntries(manifest)) {
         const path = pluginRelativePath(pluginDir, entry);
-        if (path === null || (await kind(path, parent.origin)) !== "directory") continue;
-        const shape = (await kind(join(path, "SKILL.md"), parent.origin)) === "file" ? "skill" : "skills";
+        if (path === null || (await kind(path, parent.base)) !== "directory") continue;
+        const shape = (await kind(join(path, "SKILL.md"), parent.base)) === "file" ? "skill" : "skills";
         add({ path, origin: parent.origin, shape });
       }
     }
